@@ -1,37 +1,51 @@
 #!/usr/bin/env node
 /**
- * Altare-side queue agent for the "Julie direct-command free agent" prototype.
+ * Altare-side worker agent for the "Julie direct-command free agent"
+ * prototype — board v2 transport (Cloudflare Worker "julie-board").
  *
- * Runs inside the existing Altare app slot (mausbot-trial), next to OpenMausBot.
- * Zero dependencies; requires Node >= 18 (global fetch). Altare slot node is v20.
+ * Runs inside the existing Altare app slot (mausbot-trial), next to
+ * OpenMausBot. Zero dependencies; requires Node >= 18 (global fetch).
  *
- * Transport: GitHub queue repository (public, public-information only).
- *   - Polls  GET /repos/{repo}/contents/tasks            -> task JSON files
- *   - Writes PUT /repos/{repo}/contents/results/<id>.md  -> result markdown
- * Brain: BlockRun keyless free models (OpenAI-compatible API).
- *   The model is chosen at run time from the live catalog, restricted to
- *   billing_mode=free AND available=true, mirroring custom.blockrun's helper.
- * Tools: plain keyless fetch of the URLs listed in the task (no search API,
- *   no credentials, public pages only).
+ * Transport (replaces the GitHub queue repo of v1):
+ *   - Polls  GET  {ALTARE_BOARD_URL}/tasks          -> pending task list
+ *   - Reads  GET  {ALTARE_BOARD_URL}/tasks/<id>     -> task content (public)
+ *   - Writes POST {ALTARE_BOARD_URL}/tasks/<id>/result
+ *     with the task's one-time write key in the X-Write-Key header.
+ *     The board invalidates the key after one successful post.
+ *
+ * Write keys: this agent holds NO standing credential. For each task,
+ * Julie issues a one-time write key when she creates the task; the key
+ * reaches this agent through the delivery route decided in the next
+ * stage and is read from a local JSON file mapping task_id -> write_key
+ * (re-read on every poll, so keys can be added without a restart).
+ * Tasks without a key are skipped and logged.
+ *
+ * Brain: BlockRun keyless free models (OpenAI-compatible API), chosen at
+ * run time from the live catalog, restricted to billing_mode=free AND
+ * available=true, mirroring custom.blockrun's helper.
+ * Tools: plain keyless fetch of the URLs listed in the task (no search
+ * API, no credentials, public pages only).
  *
  * Required environment:
- *   ALTARE_QUEUE_TOKEN  fine-grained PAT scoped to the queue repo only
- *                       (Contents: Read and write). Never logged.
+ *   ALTARE_BOARD_URL        e.g. https://julie-board.<subdomain>.workers.dev
  * Optional environment:
- *   ALTARE_QUEUE_REPO   default "juri1031-muse/altare-queue"
- *   ALTARE_QUEUE_BRANCH default "main"
- *   ALTARE_POLL_MS      default 60000
+ *   ALTARE_BOARD_KEYS_FILE  default "./board-keys.json" (next to this file)
+ *   ALTARE_POLL_MS          default 60000
  *
- * The token value must never be printed. This script never logs headers.
+ * Key values must never be printed. This script never logs key material.
  */
 
-const REPO = process.env.ALTARE_QUEUE_REPO || "juri1031-muse/altare-queue";
-const BRANCH = process.env.ALTARE_QUEUE_BRANCH || "main";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const BOARD = (process.env.ALTARE_BOARD_URL || "").replace(/\/+$/, "");
+const KEYS_FILE =
+  process.env.ALTARE_BOARD_KEYS_FILE ||
+  path.join(path.dirname(fileURLToPath(import.meta.url)), "board-keys.json");
 const POLL_MS = Number(process.env.ALTARE_POLL_MS || 60000);
-const TOKEN = process.env.ALTARE_QUEUE_TOKEN || "";
-const GH = "https://api.github.com";
 const BLOCKRUN = "https://blockrun.ai/api/v1";
-const UA = "altare-queue-agent/0.1 (public-info prototype)";
+const UA = "altare-board-agent/0.2 (public-info prototype)";
 
 const MODEL_PREFERENCE = [
   "poolside/laguna-xs-2.1",
@@ -47,57 +61,29 @@ function log(...args) {
   console.log(new Date().toISOString(), ...args);
 }
 
-async function gh(path, options = {}) {
-  const res = await fetch(GH + path, {
-    ...options,
-    headers: {
-      "User-Agent": UA,
-      Accept: "application/vnd.github+json",
-      ...(TOKEN ? { Authorization: `Bearer ${TOKEN}` } : {}),
-      ...(options.headers || {}),
-    },
-  });
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    throw new Error(`GitHub ${options.method || "GET"} ${path} -> ${res.status} ${body.slice(0, 200)}`);
-  }
-  return res.json();
-}
-
-async function listDir(dir) {
+async function loadKeys() {
   try {
-    const items = await gh(`/repos/${REPO}/contents/${dir}?ref=${BRANCH}`);
-    return Array.isArray(items) ? items : [];
-  } catch (e) {
-    if (String(e.message).includes("404")) return [];
-    throw e;
-  }
-}
-
-async function readJsonFile(path) {
-  const data = await gh(`/repos/${REPO}/contents/${path}?ref=${BRANCH}`);
-  const text = Buffer.from(data.content || "", "base64").toString("utf-8");
-  return JSON.parse(text);
-}
-
-async function writeFile(path, text, message) {
-  const body = {
-    message,
-    content: Buffer.from(text, "utf-8").toString("base64"),
-    branch: BRANCH,
-  };
-  // If the file already exists, GitHub requires its sha for update.
-  try {
-    const existing = await gh(`/repos/${REPO}/contents/${path}?ref=${BRANCH}`);
-    if (existing && existing.sha) body.sha = existing.sha;
+    const text = await readFile(KEYS_FILE, "utf-8");
+    const data = JSON.parse(text);
+    return data && typeof data === "object" ? data : {};
   } catch (_) {
-    /* new file */
+    return {};
   }
-  return gh(`/repos/${REPO}/contents/${path}`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+}
+
+async function board(pathname, options = {}) {
+  const res = await fetch(BOARD + pathname, {
+    ...options,
+    headers: { "User-Agent": UA, ...(options.headers || {}) },
   });
+  const text = await res.text();
+  let data = null;
+  try {
+    data = JSON.parse(text);
+  } catch (_) {
+    /* leave null */
+  }
+  return { status: res.status, ok: res.ok, data, text };
 }
 
 function htmlToText(html) {
@@ -179,14 +165,14 @@ const SYSTEM_PROMPT = [
   "Never invent facts that are not in the sources.",
 ].join(" ");
 
-async function processTask(taskFile, doneIds) {
-  const id = taskFile.name.replace(/\.json$/, "");
-  if (doneIds.has(id)) return;
+async function processTask(id, writeKey, doneIds) {
   log("task start", id);
   let header = { task_id: id, status: "error" };
   let body = "";
   try {
-    const task = await readJsonFile(`tasks/${taskFile.name}`);
+    const got = await board(`/tasks/${id}`);
+    if (!got.ok || !got.data) throw new Error(`board get task -> ${got.status}`);
+    const task = got.data;
     const urls = Array.isArray(task.urls) ? task.urls.slice(0, 5) : [];
     const fetched = [];
     for (const u of urls) fetched.push(await fetchUrlText(u));
@@ -219,37 +205,63 @@ async function processTask(taskFile, doneIds) {
   const md =
     `---\n${JSON.stringify(header, null, 2)}\n---\n\n` +
     `finished_at: ${new Date().toISOString()}\n\n${body}\n`;
-  await writeFile(`results/${id}.md`, md, `result ${id} (${header.status})`);
+  const posted = await board(`/tasks/${id}/result`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Write-Key": writeKey },
+    body: JSON.stringify({
+      result: md,
+      meta: {
+        status: header.status,
+        requested_model: header.requested_model || null,
+        response_model: header.response_model || null,
+        model_match: header.model_match ?? null,
+      },
+    }),
+  });
+  if (!posted.ok) {
+    throw new Error(
+      `board post result -> ${posted.status} ${posted.text.slice(0, 200)}`
+    );
+  }
   doneIds.add(id);
   log("task done", id, header.status);
 }
 
-async function tick(doneIds) {
-  const [tasks, results] = await Promise.all([listDir("tasks"), listDir("results")]);
-  for (const r of results) doneIds.add(r.name.replace(/\.md$/, ""));
-  for (const t of tasks) {
-    if (t.name.endsWith(".json")) {
-      try {
-        await processTask(t, doneIds);
-      } catch (e) {
-        log("task failed to write result", t.name, String(e.message || e).slice(0, 200));
+async function tick(doneIds, noKeyLogged) {
+  const listed = await board("/tasks");
+  if (!listed.ok || !listed.data || !Array.isArray(listed.data.tasks)) {
+    throw new Error(`board list tasks -> ${listed.status}`);
+  }
+  const keys = await loadKeys();
+  for (const t of listed.data.tasks) {
+    if (doneIds.has(t.id)) continue;
+    const writeKey = keys[t.id];
+    if (!writeKey) {
+      if (!noKeyLogged.has(t.id)) {
+        log("task skipped (no write key delivered yet)", t.id);
+        noKeyLogged.add(t.id);
       }
+      continue;
+    }
+    try {
+      await processTask(t.id, writeKey, doneIds);
+    } catch (e) {
+      log("task failed", t.id, String(e.message || e).slice(0, 200));
     }
   }
 }
 
 async function main() {
-  if (!TOKEN) {
-    log("ALTARE_QUEUE_TOKEN is not set; polling read-only is disabled in this prototype. Exiting.");
+  if (!BOARD) {
+    log("ALTARE_BOARD_URL is not set. Exiting.");
     process.exit(1);
   }
-  log("altare queue agent started", { repo: REPO, branch: BRANCH, poll_ms: POLL_MS });
+  log("altare board agent started", { board: BOARD, poll_ms: POLL_MS });
   const doneIds = new Set();
-  // First pass immediately, then on interval. Errors in a pass are logged
-  // and retried on the next pass; a single bad task never kills the loop.
+  const noKeyLogged = new Set();
   const run = async () => {
     try {
-      await tick(doneIds);
+      await tick(doneIds, noKeyLogged);
     } catch (e) {
       log("poll error", String(e.message || e).slice(0, 300));
     }
